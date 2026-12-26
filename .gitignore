@@ -8,7 +8,8 @@ config.json
 # runtime state / logs (account data)
 *.log
 *.jsonl
-state.json
+state*.json*
+.lock
 STOP
 nohup.out
 
