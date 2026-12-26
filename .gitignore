@@ -1,0 +1,16 @@
+# secrets — never, ever
+*.key
+.key_id
+prod.key
+.env
+config.json
+
+# runtime state / logs (account data)
+*.log
+*.jsonl
+state.json
+STOP
+nohup.out
+
+__pycache__/
+.venv/
