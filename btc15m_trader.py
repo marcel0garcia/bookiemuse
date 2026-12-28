@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""SHABBA-15MIN v2: Kalshi BTC 15-minute trader. Paper by default.
+"""SHABBA-15MIN v3: Kalshi BTC 15-minute trader. Paper by default.
 
-Idea: price P(YES) from BRTI and recent volatility. Buy a side only when it
-is at least `min_edge` cheaper than our price after fees, the gap has lasted
-`hold_seconds`, and BTC is not sitting on the strike. Hold to settlement.
+Idea: buy with short-term momentum, and only when Kalshi has not caught up.
+BTC must be trending (1, 3 and 5 minute moves agree), and that side must still
+be `min_edge` cheaper than a random-walk price after fees, for `hold_seconds`.
+Hold to settlement. Rules follow github.com/prajwolp2/kalshi-bot (v0.4.2).
 
     python3 btc15m_trader.py                 paper (default)
     python3 btc15m_trader.py --live          real money; also needs "paper_mode": false
     python3 btc15m_trader.py --new-session   clear P&L and loss streak after a stop
     touch STOP                               no new trades; exits once positions settle
 """
-import argparse, base64, fcntl, json, math, os, statistics, sys, threading, time, uuid
+import argparse, base64, collections, fcntl, json, math, os, statistics, sys, threading, time, uuid
 from datetime import datetime, timezone
 
 if sys.version_info < (3, 9):
@@ -31,17 +32,19 @@ DEFAULTS = {
     "key_id_path": "~/kalshi/.key_id",
     "private_key_path": "~/kalshi/prod.key",
     # strategy
-    "min_edge": 0.08,             # required edge per contract, after the fee
-    "hold_seconds": 5,            # the edge must last this long
-    "min_strike_distance": 25,    # skip when BTC is within this many $ of the strike
+    "momentum_z": 1.0,            # 3-minute move, in standard deviations
+    "max_hour_move": 0.003,       # skip if BTC already ran 0.3% our way in the last hour
+    "min_edge": 0.02,             # required edge per contract, after the fee
+    "hold_seconds": 4,            # the signal must last this long
+    "vol_multiplier": 1.05,
     "max_spread": 0.02,
-    "entry_from": 540,            # seconds before close
-    "entry_until": 150,
+    "min_mid": 0.10,              # only trade when YES is between these prices
+    "max_mid": 0.90,
+    "entry_until": 90,            # no entries in the last 90 seconds
     # money
-    "bet": 20.0,                  # most to spend per window, fees included
-    "min_bet": 5.0,
-    "session_stop": 80.0,         # live only, like the next two
-    "max_losses": 4,
+    "contracts": 10,              # per window
+    "session_stop": 40.0,         # live only, like the next two
+    "max_losses": 8,
     "balance_floor": 100.0,
     "session_hours": 0,           # 0 = run until stopped
 }
@@ -70,18 +73,29 @@ def asks(opposite_bids):
     return sorted((ONE - p, c) for p, c in opposite_bids.items())
 
 
-def walk(levels, budget, fair, min_edge):
-    """Take asks cheapest first while each level still has the edge and the
-    budget holds. Returns (whole contracts, limit price, cost with fees)."""
+def walk(levels, contracts, budget, fair, min_edge):
+    """Take asks cheapest first, up to `contracts`, while each level still has
+    the edge and the budget holds. Returns (whole contracts, limit price, cost with fees)."""
     count, spent, limit = 0, 0.0, None
     for price, size in levels:
         if edge(fair, price) < min_edge - 1e-9:
             break
         each = price / ONE + 0.07 * price * (ONE - price) / ONE ** 2
-        take = min(int(size), int((budget - 0.01 - spent) / each))     # a cent for fee rounding
+        take = min(int(size), contracts - count, int((budget - 0.01 - spent) / each))     # a cent for fee rounding
         if take > 0:
             count, spent, limit = count + take, spent + take * each, price
     return count, limit, math.ceil(round(spent * 100, 6)) / 100
+
+
+def trend(now, past, sigma, z):
+    """+1 up, -1 down, 0 none. `past` holds BRTI 1, 3 and 5 minutes ago."""
+    one, three, five = (math.log(now / p) for p in past)
+    score = three / (sigma * math.sqrt(180))
+    if score >= z and one > 0 and five > 0:
+        return 1
+    if score <= -z and one < 0 and five < 0:
+        return -1
+    return 0
 
 
 # ---------------------------------------------------------------- Kalshi
@@ -146,6 +160,7 @@ class Feed:
         self.want = self.have = None
         self.books = {"yes": {}, "no": {}}
         self.brti, self.brti_at, self.error = None, 0, "starting"
+        self.history = collections.deque(maxlen=400)      # (time, BRTI), a bit over 5 minutes
 
     def start(self):
         threading.Thread(target=self.run, daemon=True).start()
@@ -160,6 +175,13 @@ class Feed:
                 return None
             return self.brti, dict(self.books["yes"]), dict(self.books["no"])
 
+    def past(self, minutes):
+        """BRTI that many minutes ago, or None if we were not listening then."""
+        with self.lock:
+            target = time.time() - 60 * minutes
+            old = [(t, v) for t, v in self.history if target - 20 <= t <= target]
+        return old[-1][1] if old else None
+
     def apply(self, m):
         kind, msg = m.get("type"), m.get("msg") or {}
         with self.lock:
@@ -168,6 +190,7 @@ class Feed:
                 d = json.loads(d) if isinstance(d, str) else d or {}
                 if d.get("value") is not None:
                     self.brti, self.brti_at = float(d["value"]), time.time()
+                    self.history.append((self.brti_at, self.brti))
                     self.tick.set()
             elif kind == "orderbook_snapshot" and msg.get("market_ticker") == self.want:
                 # with use_yes_price, NO levels arrive on the YES scale
@@ -218,10 +241,11 @@ class Feed:
 
 
 class Vol:
-    """Volatility from the last 60 closed one-minute Coinbase candles, used as is."""
+    """Volatility from the last 60 closed one-minute Coinbase candles, and how far BTC
+    moved over that hour."""
 
     def __init__(self):
-        self.sigma, self.close, self.at, self.error = None, None, 0, "starting"
+        self.sigma, self.hour_move, self.close, self.at, self.error = None, 0, None, 0, "starting"
 
     def start(self):
         threading.Thread(target=self.run, daemon=True).start()
@@ -246,7 +270,8 @@ class Vol:
         per_min = statistics.pstdev(moves)
         if not 0.00003 < per_min < 0.01:
             raise RuntimeError(f"implausible volatility {per_min}")
-        self.sigma, self.close, self.at = per_min / math.sqrt(60), closes[-1], time.time()
+        self.sigma, self.hour_move = per_min / math.sqrt(60), math.log(closes[-1] / closes[0])
+        self.close, self.at = closes[-1], time.time()
 
     def read(self, brti):
         """sigma, or None when it is old or BRTI and Coinbase disagree by over 1%."""
@@ -309,7 +334,7 @@ class Trader:
             return "session time is up"
         if self.paper:
             return None                          # paper keeps collecting evidence
-        if c["session_stop"] + s["pnl"] < c["min_bet"]:
+        if c["session_stop"] + s["pnl"] < 1:
             return f"session stop, P&L ${s['pnl']:+.2f}"
         if s["losses"] >= c["max_losses"]:
             return f"{s['losses']} losses in a row"
@@ -321,10 +346,10 @@ class Trader:
         if any(p["status"] == "unknown" or time.time() > p["close"] + 900 for p in self.state["positions"]):
             return 0.0                           # resolve what we hold first
         if self.paper:
-            return self.cfg["bet"]
+            return self.cfg["contracts"]        # a contract never costs more than $1
         if self.balance is None:
             return 0.0
-        return min(self.cfg["bet"], self.cfg["session_stop"] + self.state["pnl"] - self.open_cost(),
+        return min(self.cfg["session_stop"] + self.state["pnl"] - self.open_cost(),
                    self.balance - self.cfg["balance_floor"])
 
     # ----- positions
@@ -413,37 +438,45 @@ class Trader:
 
         data = self.feed.read(w["ticker"])
         sigma = self.vol.read(data[0]) if data else None
-        if not sigma or not data[1] or not data[2]:
+        past = [self.feed.past(m) for m in (1, 3, 5)]
+        if not sigma or not data[1] or not data[2] or None in past:
             self.edge_since = {}
             if self.every("no data", 60):
-                self.log(f"waiting for data (feed: {self.feed.error or 'ok'}, vol: {self.vol.error or 'ok'})")
+                self.log(f"waiting for data (feed: {self.feed.error or 'ok'}, vol: {self.vol.error or 'ok'}, "
+                         f"5-minute history: {'missing' if None in past else 'ok'})")
             return
         brti, yes_bids, no_bids = data
         tau = w["close"] - time.time()
-        fair = fair_yes(brti, w["strike"], tau, sigma)
+        fair = fair_yes(brti, w["strike"], tau, sigma * c["vol_multiplier"])
+        way = trend(brti, past, sigma, c["momentum_z"])
         bid, ask = max(yes_bids), ONE - max(no_bids)
         snap = dict(ticker=w["ticker"], tau=round(tau, 1), brti=brti, strike=w["strike"], fair_yes=round(fair, 4),
-                    yes_bid=bid / ONE, yes_ask=ask / ONE, sigma=sigma)
+                    yes_bid=bid / ONE, yes_ask=ask / ONE, sigma=sigma,
+                    trend=way, hour_move=round(self.vol.hour_move, 5))
         if self.every("heartbeat", 10):
             self.log(type="heartbeat", **snap)
         if self.every("status", 60):
             self.log(f"T-{tau / 60:.1f}m BRTI ${brti:,.0f} vs ${w['strike']:,.0f} | "
-                     f"model {fair * 100:.0f}c, book {bid / 100:g}/{ask / 100:g}c")
+                     f"model {fair * 100:.0f}c, book {bid / 100:g}/{ask / 100:g}c | "
+                     f"{('no trend', 'UP', 'DOWN')[way]}")
 
-        ok = (c["entry_until"] <= tau <= c["entry_from"] and 0 < ask - bid <= round(c["max_spread"] * ONE)
-              and abs(brti - w["strike"]) >= c["min_strike_distance"]
+        ok = (way and tau >= c["entry_until"] and 0 < ask - bid <= round(c["max_spread"] * ONE)
+              and c["min_mid"] <= (bid + ask) / 2 / ONE <= c["max_mid"]
+              and way * self.vol.hour_move <= c["max_hour_move"]
               and self.state["attempts"].get(w["ticker"], 0) < 3 and not self.stop_reason()
               and not any(p["ticker"] == w["ticker"] for p in self.state["positions"]))
-        for side, f, levels in (("yes", fair, asks(no_bids)), ("no", 1 - fair, asks(yes_bids))):
-            if not ok or edge(f, levels[0][0]) < c["min_edge"]:
-                self.edge_since.pop(side, None)
-                continue
-            if time.time() - self.edge_since.setdefault(side, time.time()) < c["hold_seconds"]:
-                continue
-            count, limit, cost = walk(levels, self.budget(), f, c["min_edge"])
-            if count and cost >= c["min_bet"]:
-                self.edge_since = {}
-                return self.buy(side, count, limit, cost, f, snap)
+        side, f, levels = ("yes", fair, asks(no_bids)) if way > 0 else ("no", 1 - fair, asks(yes_bids))
+        if not ok or edge(f, levels[0][0]) < c["min_edge"]:
+            self.edge_since = {}
+            return
+        if side not in self.edge_since:
+            self.edge_since = {side: time.time()}       # a change of side starts the clock again
+        if time.time() - self.edge_since[side] < c["hold_seconds"]:
+            return
+        count, limit, cost = walk(levels, c["contracts"], self.budget(), f, c["min_edge"])
+        if count:
+            self.edge_since = {}
+            self.buy(side, count, limit, cost, f, snap)
 
     def buy(self, side, count, limit, cost, fair, snap):
         w = self.window
@@ -493,10 +526,10 @@ class Trader:
         self.drop(p)
 
     def run(self):
-        self.log(f"SHABBA-15MIN v2 | {self.mode.upper()} | ${self.cfg['bet']:g} per window | "
+        self.log(f"SHABBA-15MIN v3 momentum | {self.mode.upper()} | {self.cfg['contracts']} contracts per window | "
                  f"edge {self.cfg['min_edge'] * 100:g}c after fees | carried P&L ${self.state['pnl']:+.2f}, "
                  f"{len(self.state['positions'])} open", type="session_start",
-                 settings={k: v for k, v in self.cfg.items() if not k.endswith("_path")})
+                 version=3, settings={k: v for k, v in self.cfg.items() if not k.endswith("_path")})
         self.feed.start(); self.vol.start()
         reason = None
         while True:

@@ -2,11 +2,8 @@
   "paper_mode": true,
   "key_id_path": "~/kalshi/.key_id",
   "private_key_path": "~/kalshi/prod.key",
-  "min_edge": 0.08,
-  "hold_seconds": 5,
-  "min_strike_distance": 25,
-  "bet": 20.0,
-  "session_stop": 80.0,
-  "max_losses": 4,
+  "contracts": 10,
+  "session_stop": 40.0,
+  "max_losses": 8,
   "balance_floor": 100.0
 }

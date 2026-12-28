@@ -57,13 +57,15 @@ class Exchange:
 
 class Feed:
     error, value = None, 90100.0
+    before = 90000.0                          # BRTI 1, 3 and 5 minutes ago: trending up
     def __init__(self): self.yes, self.no = {5400: 500.0}, {4500: 500.0}      # 54/55c
     def watch(self, t): pass
+    def past(self, minutes): return self.before
     def read(self, t): return self.value, dict(self.yes), dict(self.no)
 
 
 class Vol:
-    error, sigma = None, 0.0005 / 60 ** 0.5
+    error, sigma, hour_move = None, 0.0005 / 60 ** 0.5, 0.0
     def read(self, brti): return self.sigma
 
 
@@ -135,13 +137,13 @@ def test_08_paper_pnl_is_counted_and_sends_nothing(world):
     t = world(paper_mode=True); go(t, world.clock); finish(t, world.clock, "no", world.ex)
     assert t.state["pnl"] < 0 and not world.ex.sent
 
-@pytest.mark.parametrize("bid", [800, 1500, 3300, 5100, 6000])
+@pytest.mark.parametrize("bid", [1500, 3300, 5100, 6000])
 def test_09_two_cent_spread_is_allowed(world, bid):
     t = world(); t.feed.yes, t.feed.no = {bid: 500.0}, {bt.ONE - bid - 200: 500.0}; go(t, world.clock)
     assert len(world.ex.sent) == 1
 
 def test_10_stops_at_the_last_good_level():
-    n, limit, cost = bt.walk([(5400, 10), (5750, 1000)], 20, 0.60, 0.025)
+    n, limit, cost = bt.walk([(5400, 10), (5750, 1000)], 50, 20, 0.60, 0.025)
     assert (n, limit) == (10, 5400) and cost == pytest.approx(5.40 + 0.18)
 
 def test_11_fee_rounding_is_exact():
@@ -163,21 +165,50 @@ def test_walk_never_exceeds_budget_or_loses_the_edge():
     for _ in range(3000):
         levels = sorted({rng.randrange(100, 9900): rng.randrange(1, 60) for _ in range(6)}.items())
         fair, budget = rng.uniform(.05, .95), rng.uniform(1, 50)
-        n, limit, cost = bt.walk(levels, budget, fair, 0.05)
-        assert cost <= budget + 1e-9 and (not n or bt.edge(fair, limit) >= 0.05 - 1e-6)
+        n, limit, cost = bt.walk(levels, 40, budget, fair, 0.05)
+        assert n <= 40 and cost <= budget + 1e-9 and (not n or bt.edge(fair, limit) >= 0.05 - 1e-6)
 
 def test_brief_edge_is_ignored(world):
     t = world(); go(t, world.clock, 3); t.feed.no = {1500: 500.0}; t.feed.yes = {8400: 500.0}
     go(t, world.clock, 3); assert not world.ex.sent
 
-@pytest.mark.parametrize("change", ["near", "early", "late", "wide"])
+def test_trend():
+    s = 0.0005 / 60 ** .5                    # 3-minute standard deviation: 0.087%
+    assert bt.trend(100.1, (100.05, 100, 99.9), s, 1) == 1
+    assert bt.trend(99.9, (99.95, 100, 100.1), s, 1) == -1
+    assert bt.trend(100.05, (100, 100, 100), s, 1) == 0          # too small
+    assert bt.trend(100.1, (100.2, 100, 99.9), s, 1) == 0        # last minute disagrees
+    assert bt.trend(100.1, (100.05, 100, 100.2), s, 1) == 0      # five minutes disagrees
+
+def test_buys_with_the_trend_only(world):
+    t = world(); go(t, world.clock); assert t.state["positions"][0]["side"] == "yes"
+
+def test_down_trend_buys_no(world):
+    t = world(); t.feed.value, t.feed.before = 89900.0, 90000.0
+    t.feed.yes, t.feed.no = {4500: 500.0}, {5400: 500.0}
+    go(t, world.clock); assert t.state["positions"][0]["side"] == "no"
+
+@pytest.mark.parametrize("change", ["flat", "against", "ran", "late", "wide", "extreme", "no history"])
 def test_no_trade_when(world, change):
     t = world()
-    if change == "near": t.feed.value, t.feed.no, t.feed.yes = 90020.0, {8000: 500.0}, {1900: 500.0}
-    if change == "early": world.clock.now = T0 + 100.0
-    if change == "late": world.clock.now = T0 + 800.0
+    if change == "flat": t.feed.before = 90099.0
+    if change == "against": t.feed.before = 90200.0        # YES is cheap, but BTC is falling
+    if change == "ran": t.vol.hour_move = 0.004
+    if change == "late": world.clock.now = T0 + 815.0
     if change == "wide": t.feed.yes = {5000: 500.0}
+    if change == "extreme": t.feed.yes, t.feed.no = {700: 500.0}, {9200: 500.0}
+    if change == "no history": t.feed.before = None
     go(t, world.clock); assert not world.ex.sent
+
+def test_size_is_capped(world):
+    t = world(); go(t, world.clock); assert t.state["positions"][0]["count"] == 10
+
+def test_feed_history(monkeypatch):
+    c = Clock(); monkeypatch.setattr(bt, "time", c); f = bt.Feed(None)
+    for i in range(301):
+        f.apply({"type": "cfbenchmarks_value", "msg": {"data": {"value": 1000 + i}}}); c.now += 1
+    assert f.past(1) == 1241 and f.past(5) == 1001
+    c.now += 200; assert f.past(1) is None                 # nothing heard back then
 
 def test_no_side_price_is_sent_on_the_yes_scale():
     sent = {}
@@ -190,8 +221,8 @@ def test_three_no_fills_then_leave_the_window(world):
     assert len(world.ex.sent) == 3 and not t.state["positions"]
 
 def test_losses_stop_live_trading(world):
-    t = world(); t.state["losses"] = 4; go(t, world.clock); assert not world.ex.sent
-    t.state.update(losses=0, pnl=-70.0); go(t, world.clock); assert world.ex.fills[0]["cost"] <= 10
+    t = world(); t.state["losses"] = 8; go(t, world.clock); assert not world.ex.sent
+    t.state.update(losses=0, pnl=-37.0); go(t, world.clock); assert world.ex.fills[0]["cost"] <= 3
 
 
 # ---- order book stream
@@ -224,7 +255,7 @@ def test_chaos_books_match_the_exchange(world, seed):
     rng, ex, clock = random.Random(seed), world.ex, world.clock
     start = ex.cash = 1e6
     clock.now = float(T0)
-    over = dict(session_stop=1e6, max_losses=10**6)
+    over = dict(contracts=40, session_stop=1e6, max_losses=10**6)
     t, paid = world(**over), set()
 
     def settle_closed():
@@ -238,6 +269,7 @@ def test_chaos_books_match_the_exchange(world, seed):
         if clock.now % 900 < 3:
             t.feed.value = ex.strike + rng.choice([-1, 1]) * rng.uniform(0, 200)
             p = min(max(int(bt.fair_yes(t.feed.value, ex.strike, 400, Vol.sigma) * 100) + rng.randint(-20, 20), 3), 95)
+            t.feed.before = t.feed.value + rng.choice([-1, 1]) * 150
             t.feed.yes, t.feed.no = {p * 100: 300.0}, {bt.ONE - (p + 1) * 100: 300.0}
         ex.mode = rng.choice(["ok", "ok", "timeout", "lost", "nofill", "reject"])
         if rng.random() < .02: ex.down = rng.randint(1, 5)

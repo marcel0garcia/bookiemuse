@@ -31,7 +31,7 @@ def load(paths):
             except ValueError: continue
             kind = e.get("type")
             if kind == "window_open": strikes[e["ticker"]] = float(e["strike"])
-            elif kind == "heartbeat" and 150 <= e["tau"] <= 540: beats.setdefault(e["ticker"], []).append(e)
+            elif kind == "heartbeat" and 90 <= e["tau"] <= 840: beats.setdefault(e["ticker"], []).append(e)
             elif kind == "settlement" and "id" in e: trades[e["id"]] = e
             elif kind == "session_start": settings.add(json.dumps(e.get("settings"), sort_keys=True))
     order = sorted(strikes, key=close_time)
@@ -54,8 +54,8 @@ def main(paths):
         m, lo, hi = ci([100 * t["pnl"] / t["count"] for t in trades])
         print(f"Cents per contract  {m:+.2f}    95% range [{lo:+.2f}, {hi:+.2f}]")
         print(f"Total ${sum(t['pnl'] for t in trades):+.2f}, won {sum(t['pnl'] > 0 for t in trades)} of {len(trades)}")
-    if len(trades) < 200:
-        print("\nToo few trades to judge the money line yet.")
+    if len(trades) < 500:
+        print(f"\nProgress check only: {len(trades)} of the 500 trades the test needs.")
 
 
 if __name__ == "__main__":
